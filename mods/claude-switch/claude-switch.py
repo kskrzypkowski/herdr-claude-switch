@@ -641,6 +641,8 @@ Description=claude-switch auto check
 [Service]
 Type=oneshot
 ExecStart={python} {script} auto
+# 2 = nothing to do; 3 = a switch was blocked, which stays a visible failure
+SuccessExitStatus=2
 """
 TIMER = """[Unit]
 Description=claude-switch auto check every 2 minutes
