@@ -4,30 +4,35 @@
 Modelled on realiti4/claude-swap (MIT), smaller and stricter:
 
 - Accounts are signed in only through Claude Code's own `claude auth login`, run in a scratch
-  CLAUDE_CONFIG_DIR. This tool speaks no OAuth, calls no Anthropic endpoint and never prints,
-  logs or sends a token.
+  CLAUDE_CONFIG_DIR. Tokens are never printed or logged, and go only to Anthropic: the usage
+  endpoint (each saved account's 5h / 7d) and the token endpoint (a new access token for an idle
+  saved account). The active login is left to Claude Code.
 - A switch replaces only `claudeAiOauth` in ~/.claude/.credentials.json (MCP logins in the same
   file stay) and `oauthAccount` in ~/.claude.json, under Claude Code's own lock directories, after
   backing up the outgoing login. Any failure rolls back.
 - Running sessions re-read the credential file on their next message. Claude Code stops a session
   whose account changed unless CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 was set when it started, so a
   switch refuses while such unprotected sessions run (see `protect`).
-- Usage comes from the fleet-limits statusline cache (~/.cache/herdr-limits/claude-<account>.json),
-  which is Claude Code's own statusline `rate_limits`.
+- Usage: the fleet-limits statusline cache (~/.cache/herdr-limits/claude-<account>.json) for the
+  active account, the usage endpoint for the others, whichever reading is newer.
 
-Commands: status [--json] | add NAME | login NAME | use NAME [--force] [--dry-run] |
+Commands: status [--json] | add NAME | login NAME | use NAME [--force] [--dry-run] | poll [--force] |
+threshold NAME N|off | disable NAME | enable NAME | rename OLD NEW |
 auto [--dry-run] | protect | restart-idle | priority NAME N | config KEY VALUE |
 schedule add HH:MM NAME [DAYS] | schedule rm INDEX | apply JSON | timer on|off | remove NAME
 """
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -41,10 +46,11 @@ DATA = HOME / ".local/share/claude-switch"
 SLOTS = DATA / "slots"
 STATE = DATA / "state.json"
 EVENTS = DATA / "events.jsonl"
+USAGE = DATA / "usage.json"
 CONFIG = HOME / ".config/claude-switch/config.json"
 LIMITS = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "herdr-limits"
 PROTECT_ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
-DEFAULTS = {"threshold": 90, "hysteresis": 10, "cooldown_min": 5, "schedules": []}
+DEFAULTS = {"threshold": 90, "hysteresis": 10, "cooldown_min": 5, "return_mode": "recovered", "schedules": []}
 DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 LOCK_WAIT_S = 9
 
@@ -97,8 +103,8 @@ def event(kind, **fields):
 
 
 def slot_path(name):
-    if not name or "/" in name or name.startswith("."):
-        raise Refused(f"bad account name: {name!r}")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", name or ""):
+        raise Refused(f"bad account name {name!r}: letters, digits, _ and -, up to 32")
     return SLOTS / f"{name}.json"
 
 
@@ -223,6 +229,9 @@ def cmd_add(name, cred=None, account=None, priority=None):
             raise Refused(f"{name!r} holds another account; pick another name or `remove` it first")
         write_json(slot_path(name), {"name": name, "priority": priority if priority is not None else old.get("priority", 0),
                                      "account": account, "credential": cred, "saved_at": int(time.time())})
+        store = read_json(USAGE, {}) or {}
+        if store.pop(account.get("accountUuid"), None) is not None:  # a new sign-in clears "sign in again"
+            write_json(USAGE, store)
     event("added", name=name)
     print(f"saved {name}")
 
@@ -264,6 +273,7 @@ def cmd_use(name, force=False, dry_run=False, reason="manual"):
         print(f"would switch to {name}")
         return False
     with all_locks():
+        target = read_json(slot_path(name)) or target  # `poll` may have renewed it since the read above
         cred, account = live()
         outgoing = active_slot()
         # Back up the outgoing login first: Claude Code rotates refresh tokens, so the slot copy
@@ -336,28 +346,175 @@ def cmd_restart_idle():
         print(f"{t['address']}: restarted")
 
 
-def usage(account_id):
-    """Windows of one account from the statusline cache, reset windows as 0."""
-    data = read_json(LIMITS / f"claude-{account_id}.json", {}) or {}
+# ---------- usage of every account ----------
+# Claude Code's statusline gives the active account's numbers for free (fleet-limits cache).
+# Saved accounts nobody is using are read from the usage endpoint Claude Code's /usage reads,
+# with each slot's own login, at most every POLL_EVERY_S. An expired access token of an idle slot
+# is renewed with its refresh token first; the active login is never refreshed here (Claude Code
+# does that under its own lock). This does not extend the login itself: refreshTokenExpiresAt is
+# fixed at sign-in, so every account needs `login` again before that date.
+
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"  # Claude Code's public OAuth client id
+OAUTH_BETA = "oauth-2025-04-20"
+USER_AGENT = "claude-switch/1.0"
+POLL_EVERY_S = 15 * 60  # the endpoint has an hourly request budget for non-Claude-Code clients
+BACKOFF_MAX_S = 3600
+EXPIRY_WARN_DAYS = 5
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):  # a bearer token never follows a redirect elsewhere
+        return None
+
+
+def http(url, body=None, headers=None, timeout=10):
+    """(status, JSON or None, Retry-After seconds or None); status 0 for network errors."""
+    req = urllib.request.Request(
+        url, data=None if body is None else json.dumps(body).encode(), method="GET" if body is None else "POST",
+        headers={"User-Agent": USER_AGENT, **({} if body is None else {"Content-Type": "application/json"}), **(headers or {})})
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode()), None
+    except urllib.error.HTTPError as e:
+        try:
+            payload = json.loads(e.read().decode())
+        except Exception:
+            payload = None
+        ra = (e.headers or {}).get("Retry-After") if e.headers else None
+        return e.code, payload, int(ra) if ra and str(ra).isdigit() else None
+    except (urllib.error.URLError, OSError, ValueError):
+        return 0, None, None
+
+
+def epoch(iso):
+    try:
+        return int(datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return None
+
+
+def login_expires(slot):
+    ms = (slot.get("credential") or {}).get("refreshTokenExpiresAt")
+    return int(ms / 1000) if isinstance(ms, (int, float)) and ms > 0 else None
+
+
+def refresh_slot(slot):
+    """Renew an idle slot's access token. The refresh token works once and the answer carries its
+    successor, so the slot is written before anything else, or rescued to a file if that fails."""
+    cred = slot["credential"]
+    if not cred.get("refreshToken"):
+        return None, "relogin"
+    status, data, _ = http(TOKEN_URL, {"grant_type": "refresh_token", "refresh_token": cred["refreshToken"], "client_id": CLIENT_ID})
+    if status == 200 and isinstance(data, dict) and data.get("access_token"):
+        new = {**cred, "accessToken": data["access_token"],
+               "expiresAt": int(time.time() * 1000) + int(data.get("expires_in") or 3600) * 1000}
+        if data.get("refresh_token"):
+            new["refreshToken"] = data["refresh_token"]
+        if data.get("scope"):
+            new["scopes"] = data["scope"].split()
+        slot = {**slot, "credential": new}
+        try:
+            write_json(slot_path(slot["name"]), slot)
+        except BaseException:
+            write_json(DATA / f"rescued-{slot['name']}-{int(time.time())}.json", slot)
+            raise
+        event("refreshed", name=slot["name"])
+        return slot, None
+    err = data.get("error") if isinstance(data, dict) else None
+    return None, "relogin" if err == "invalid_grant" else f"refresh-{status or 'network'}"
+
+
+def cmd_poll(force=False):
+    """Read the usage of saved accounts whose last reading is old, honouring backoff."""
+    store = read_json(USAGE, {}) or {}
     now = time.time()
-    out = {}
-    for key, w in (data.get("rate_limits") or {}).items():
-        if key in ("five_hour", "seven_day") and w:
-            past = w.get("resets_at") is not None and w["resets_at"] <= now
-            out[key] = {"pct": 0 if past else w.get("used_percentage", 0), "resets_at": w.get("resets_at")}
-    return {"windows": out, "updated_at": data.get("updated_at")}
+    lid = live_id()
+    for s in slots():
+        aid = s["account"]["accountUuid"]
+        u = store.get(aid, {})
+        if u.get("retry_at", 0) > now or (not force and now - u.get("fetched_at", 0) < POLL_EVERY_S):
+            continue
+        exp = login_expires(s)
+        if exp and exp <= now:
+            store[aid] = {**u, "error": "login-expired", "relogin": True}
+            continue
+        if aid == lid:
+            cached = read_json(LIMITS / f"claude-{aid}.json", {}) or {}
+            if not force and now - (cached.get("updated_at") or 0) < POLL_EVERY_S:
+                continue  # the statusline is fresher and free
+            cred = live()[0] or {}
+            if (cred.get("expiresAt") or 0) / 1000 <= now + 60:
+                continue  # Claude Code renews its own token on its next request
+            token = cred.get("accessToken")
+        else:
+            if (s["credential"].get("expiresAt") or 0) / 1000 <= now + 60:
+                with lock_dir(DATA / ".lock", wait=30):
+                    s = read_json(slot_path(s["name"])) or s  # a switch may have saved a newer copy
+                    if live_id() == aid:
+                        continue
+                    if (s["credential"].get("expiresAt") or 0) / 1000 <= now + 60:
+                        s, err = refresh_slot(s)
+                        if err:
+                            n = u.get("failures", 0) + 1
+                            store[aid] = {**u, "error": err, "relogin": err == "relogin", "failures": n,
+                                          "retry_at": int(now + min(300 * 2 ** (n - 1), BACKOFF_MAX_S))}
+                            continue
+            token = s["credential"].get("accessToken")
+        status, data, retry = http(USAGE_URL, headers={"Authorization": f"Bearer {token}", "anthropic-beta": OAUTH_BETA})
+        if status == 200 and isinstance(data, dict):
+            ws = {k: {"pct": float(w["utilization"]), "resets_at": epoch(w.get("resets_at"))}
+                  for k in ("five_hour", "seven_day") if isinstance(w := data.get(k), dict) and w.get("utilization") is not None}
+            store[aid] = {"fetched_at": int(now), "windows": ws}
+        else:
+            n = u.get("failures", 0) + 1
+            store[aid] = {**u, "error": f"http-{status}" if status else "network", "failures": n,
+                          "relogin": status == 401 and u.get("relogin", False),
+                          "retry_at": int(now + min(max(retry or 0, 300 * 2 ** (n - 1)), BACKOFF_MAX_S))}
+    write_json(USAGE, store)
+    return store
+
+
+def usage(account_id):
+    """Freshest windows of one account, statusline or endpoint; windows past their reset are 0."""
+    now = time.time()
+    cache = read_json(LIMITS / f"claude-{account_id}.json", {}) or {}
+    polled = (read_json(USAGE, {}) or {}).get(account_id, {})
+    readings = []
+    if cache.get("rate_limits"):
+        readings.append((cache.get("updated_at") or 0, "statusline", {
+            k: {"pct": w.get("used_percentage", 0), "resets_at": w.get("resets_at")}
+            for k, w in cache["rate_limits"].items() if k in ("five_hour", "seven_day") and w}))
+    if polled.get("windows") is not None:
+        readings.append((polled.get("fetched_at") or 0, "api", polled["windows"]))
+    at, source, ws = max(readings, key=lambda r: r[0]) if readings else (None, None, {})
+    ws = {k: {**w, "pct": 0 if w.get("resets_at") and w["resets_at"] <= now else w["pct"]} for k, w in ws.items()}
+    return {"windows": ws, "updated_at": at, "source": source, "usage_error": polled.get("error"),
+            "relogin": bool(polled.get("relogin"))}
 
 
 def fullest(account_id):
+    """Fullest window %, or None when nothing is known about the account."""
     ws = usage(account_id)["windows"]
-    return max((w["pct"] for w in ws.values()), default=0)
+    return max((w["pct"] for w in ws.values()), default=None) if ws else None
+
+
+def dead(slot, now=None):
+    exp = login_expires(slot)
+    return (exp is not None and exp <= (now or time.time())) or usage(slot["account"]["accountUuid"])["relogin"]
 
 
 def due_schedules(cfg, last, now):
-    """Schedules whose time fell in (last, now]; at most a day back."""
+    """Schedules whose time fell in (last, now]: daily ones ("at", optional "days") at most a day
+    back, one-off ones ("on": "YYYY-MM-DDTHH:MM", local time) once."""
     out = []
     start = max(last, now - 86400)
     for s in cfg.get("schedules", []):
+        if "on" in s:
+            if last < datetime.fromisoformat(s["on"]).timestamp() <= now:
+                out.append(s)
+            continue
         h, m = map(int, s["at"].split(":"))
         days = s.get("days") or DAYS
         day = datetime.fromtimestamp(start).replace(hour=h, minute=m, second=0, microsecond=0)
@@ -370,60 +527,84 @@ def due_schedules(cfg, last, now):
     return out
 
 
-def decide(cfg, accounts, active, last_switch, last_tick, now, used):
+def decide(cfg, accounts, active, last_switch, last_tick, now, used, is_dead=lambda a: False):
     """The auto rule, apart from I/O: returns (account name, reason) or (None, why not).
-    accounts: slots by priority; used(id) -> fullest window %."""
+    accounts: slots by priority; used(id) -> fullest window % or None; is_dead(slot) -> login gone.
+    1. a due schedule; 2. cooldown; 3. the active account at its threshold (or its login gone):
+    the best account under its own threshold, by priority, then known before unknown, then least
+    used; disabled and dead accounts never; 4. return_mode "recovered": back to the first account
+    by priority once it is under its threshold - hysteresis. "drain" stays until 3."""
     if not accounts or active is None:
         return None, "no active saved account"
-    by_name = {a["name"]: a for a in accounts}
+    names = {a["name"] for a in accounts}
     for s in due_schedules(cfg, last_tick, now):
-        if s["use"] in by_name and s["use"] != active["name"]:
-            return s["use"], f"schedule {s['at']}"
+        if s["use"] in names and s["use"] != active["name"]:
+            return s["use"], f"schedule {s.get('on') or s['at']}"
     if now - (last_switch or 0) < cfg["cooldown_min"] * 60:
         return None, "cooldown"
-    pid = lambda a: a["account"]["accountUuid"]
-    line = cfg["threshold"]
-    if used(pid(active)) >= line:
-        others = [a for a in accounts if a["name"] != active["name"] and used(pid(a)) < line]
-        if others:
-            best = sorted(others, key=lambda a: (-a.get("priority", 0), used(pid(a))))[0]
-            return best["name"], f"{active['name']} at {used(pid(active)):.0f}%"
-        return None, "every account is over the threshold"
-    primary = accounts[0]
-    if primary["name"] != active["name"] and primary.get("priority", 0) > active.get("priority", 0) \
-            and used(pid(primary)) < line - cfg["hysteresis"]:
-        return primary["name"], f"back to {primary['name']}"
+    pct = lambda a: used(a["account"]["accountUuid"])
+    line = lambda a: a.get("threshold") or cfg["threshold"]
+    hot = lambda a: (pct(a) or 0) >= line(a)
+    if hot(active) or is_dead(active):
+        pool = [a for a in accounts if a["name"] != active["name"] and not a.get("disabled") and not is_dead(a) and not hot(a)]
+        if pool:
+            best = min(pool, key=lambda a: (-a.get("priority", 0), pct(a) is None, pct(a) or 0))
+            return best["name"], ("login expired" if is_dead(active) else f"{active['name']} at {pct(active):.0f}%")
+        return None, "every other account is over its threshold, disabled or signed out"
+    if cfg.get("return_mode", "recovered") == "recovered":
+        primary = next((a for a in accounts if not a.get("disabled") and not is_dead(a)), None)
+        if primary and primary["name"] != active["name"] and primary.get("priority", 0) > active.get("priority", 0) \
+                and pct(primary) is not None and pct(primary) < line(primary) - cfg["hysteresis"]:
+            return primary["name"], f"back to {primary['name']}"
     return None, "nothing to do"
 
 
 def cmd_auto(dry_run=False):
-    cfg, st, now = config(), state(), time.time()
-    accounts = slots()
-    target, why = decide(cfg, accounts, active_slot(), st.get("last_switch"), st.get("last_tick") or now, now, fullest)
     if not dry_run:
-        save_state(last_tick=int(now))
+        try:
+            cmd_poll()
+        except Exception as e:  # no network must not stop schedules
+            event("poll-failed", error=type(e).__name__)
+    cfg, st, now = config(), state(), time.time()
+    last = st.get("last_tick") or now
+    target, why = decide(cfg, slots(), active_slot(), st.get("last_switch"), last, now, fullest, dead)
+    if dry_run:
+        print(f"would switch to {target}: {why}" if target else why)
+        return 0 if target else 2
+    save_state(last_tick=int(now))
+    code = 2
     if target is None:
         print(why)
-        return 2
-    if dry_run:
-        print(f"would switch to {target}: {why}")
-        return 0
-    try:
-        cmd_use(target, reason=why)
-        return 0
-    except Refused as e:
-        event("blocked", to=target, reason=why, error=str(e))
-        print(f"blocked: {e}")
-        return 3
+    else:
+        try:
+            cmd_use(target, reason=why)
+            code = 0
+        except Refused as e:
+            event("blocked", to=target, reason=why, error=str(e))
+            print(f"blocked: {e}")
+            return 3  # one-off schedules stay for the next try
+    raw = read_json(CONFIG, {}) or {}
+    keep = [s for s in raw.get("schedules", []) if "on" not in s or datetime.fromisoformat(s["on"]).timestamp() > now]
+    if len(keep) != len(raw.get("schedules", [])):
+        write_json(CONFIG, {**raw, "schedules": keep}, mode=0o644)
+    return code
 
 
 def cmd_status(as_json):
     act = active_slot()
     cfg = config()
+    now = time.time()
+    accounts = []
+    for s in slots():
+        p = public(s)
+        exp = login_expires(s)
+        accounts.append({**p, "active": bool(act and s["name"] == act["name"]), "threshold": s.get("threshold"),
+                         "disabled": bool(s.get("disabled")), "login_expires_at": exp,
+                         "login_warn": exp is not None and exp - now < EXPIRY_WARN_DAYS * 86400, **usage(p["id"])})
     out = {
         "active": act and act["name"],
         "live_saved": act is not None or live_id() is None,
-        "accounts": [{**public(s), "active": s is act or (act and s["name"] == act["name"]), **usage(public(s)["id"])} for s in slots()],
+        "accounts": accounts,
         "protected": PROTECT_ENV in ((read_json(SETTINGS, {}) or {}).get("env") or {}),
         "unprotected": [s for s in sessions() if not s["protected"]],
         "timer": timer_active(),
@@ -435,12 +616,23 @@ def cmd_status(as_json):
         return
     for a in out["accounts"]:
         ws = " ".join(f"{k}:{v['pct']:.0f}%" for k, v in a["windows"].items()) or "no data"
-        print(f"{'*' if a['active'] else ' '} {a['name']:<10} p{a['priority']:<4} {a['email'] or ''}  {ws}")
+        flags = [f"limit {a['threshold']:g}%" if a["threshold"] else "", "disabled" if a["disabled"] else "",
+                 "sign in again" if a["relogin"] else "",
+                 f"login ends {datetime.fromtimestamp(a['login_expires_at']):%Y-%m-%d}" if a["login_warn"] else ""]
+        print(f"{'*' if a['active'] else ' '} {a['name']:<10} p{a['priority']:<4} {a['email'] or ''}  {ws}  {' '.join(f for f in flags if f)}")
     if not out["live_saved"]:
         print("! the current login is not saved: run `claude-switch add NAME`")
     if out["unprotected"]:
         print(f"! {len(out['unprotected'])} unprotected session(s): switching would stop them")
-    print(f"auto timer: {'on' if out['timer'] else 'off'}, threshold {cfg['threshold']}%")
+    print(f"auto timer: {'on' if out['timer'] else 'off'}, threshold {cfg['threshold']:g}%, return {cfg['return_mode']}")
+
+
+def set_slot(name, **fields):
+    with lock_dir(DATA / ".lock", wait=30):
+        s = read_json(slot_path(name))
+        if not s:
+            raise Refused(f"no saved account {name!r}")
+        write_json(slot_path(name), {**s, **fields})
 
 
 UNIT = """[Unit]
@@ -493,6 +685,8 @@ def cmd_apply(spec):
     for key in ("threshold", "hysteresis", "cooldown_min"):
         if key in want:
             cfg[key] = float(want[key])
+    if want.get("return_mode") in ("recovered", "drain"):
+        cfg["return_mode"] = want["return_mode"]
     if "return_at" in want:
         sch = [s for s in cfg.get("schedules", []) if s.get("by") != "herdr"]
         accounts = slots()
@@ -521,24 +715,52 @@ def cmd_config(key, value):
 
 
 def cmd_schedule(args):
+    """schedule add HH:MM NAME [Mon,Tue,...]  daily (or on those days)
+    schedule add YYYY-MM-DDTHH:MM NAME       once, then removed
+    schedule rm INDEX | schedule list"""
     cfg = read_json(CONFIG, {}) or {}
     sch = cfg.setdefault("schedules", [])
     if args[:1] == ["add"] and len(args) >= 3:
         at, name = args[1], args[2]
-        datetime.strptime(at, "%H:%M")
-        days = args[3].split(",") if len(args) > 3 else None
-        if days and not set(days) <= set(DAYS):
-            raise Refused(f"days are {','.join(DAYS)}")
         if not read_json(slot_path(name)):
             raise Refused(f"no saved account {name!r}")
-        sch.append({"at": at, "use": name, **({"days": days} if days else {})})
+        if "T" in at:
+            if datetime.strptime(at, "%Y-%m-%dT%H:%M").timestamp() <= time.time():
+                raise Refused("that time has passed")
+            sch.append({"on": at, "use": name})
+        else:
+            datetime.strptime(at, "%H:%M")
+            days = args[3].split(",") if len(args) > 3 else None
+            if days and not set(days) <= set(DAYS):
+                raise Refused(f"days are {','.join(DAYS)}")
+            sch.append({"at": at, "use": name, **({"days": days} if days else {})})
     elif args[:1] == ["rm"] and len(args) == 2:
         sch.pop(int(args[1]))
-    else:
-        raise Refused("schedule add HH:MM NAME [Mon,Tue,...] | schedule rm INDEX")
+    elif args[:1] != ["list"]:
+        raise Refused(cmd_schedule.__doc__)
     write_json(CONFIG, cfg, mode=0o644)
     for i, s in enumerate(sch):
-        print(f"{i}: {s['at']} {','.join(s.get('days') or ['daily'])} -> {s['use']}")
+        when = s.get("on", "").replace("T", " ") + " once" if "on" in s else f"{s['at']} {','.join(s.get('days') or ['daily'])}"
+        print(f"{i}: {when} -> {s['use']}{' (Herdr Settings)' if s.get('by') == 'herdr' else ''}")
+
+def cmd_rename(old, new):
+    """Give a saved account another name; schedules follow it."""
+    with lock_dir(DATA / ".lock", wait=30):
+        s = read_json(slot_path(old))
+        if not s:
+            raise Refused(f"no saved account {old!r}")
+        if slot_path(new).exists():
+            raise Refused(f"{new!r} is taken")
+        write_json(slot_path(new), {**s, "name": new})
+        slot_path(old).unlink()
+    cfg = read_json(CONFIG, {}) or {}
+    if any(x["use"] == old for x in cfg.get("schedules", [])):
+        cfg["schedules"] = [{**x, "use": new} if x["use"] == old else x for x in cfg["schedules"]]
+        write_json(CONFIG, cfg, mode=0o644)
+    if state().get("active") == old:
+        save_state(active=new)
+    event("renamed", frm=old, to=new)
+    print(f"{old} is now {new}")
 
 
 def main(argv):
@@ -567,9 +789,22 @@ def main(argv):
             s = read_json(slot_path(pos[0]))
             if not s:
                 raise Refused(f"no saved account {pos[0]!r}")
-            with all_locks():
-                write_json(slot_path(pos[0]), {**s, "priority": int(pos[1])})
+            set_slot(pos[0], priority=int(pos[1]))
             print(f"{pos[0]} priority {int(pos[1])}")
+        elif cmd == "poll":
+            store = cmd_poll(force="--force" in flags)
+            for s in slots():
+                u = store.get(s["account"]["accountUuid"], {})
+                ws = " ".join(f"{k}:{w['pct']:.0f}%" for k, w in (u.get("windows") or {}).items())
+                print(f"{s['name']}: {ws or 'no reading'}{'  ' + u['error'] if u.get('error') else ''}")
+        elif cmd == "threshold" and len(pos) == 2:
+            set_slot(pos[0], threshold=None if pos[1] == "off" else float(pos[1]))
+            print(f"{pos[0]} threshold {pos[1]}")
+        elif cmd == "rename" and len(pos) == 2:
+            cmd_rename(*pos)
+        elif cmd in ("disable", "enable") and len(pos) == 1:
+            set_slot(pos[0], disabled=cmd == "disable")
+            print(f"{pos[0]} {'out of' if cmd == 'disable' else 'back in'} rotation")
         elif cmd == "apply" and len(pos) == 1:
             cmd_apply(pos[0])
         elif cmd == "config" and len(pos) == 2:

@@ -53,6 +53,22 @@
       }
     ]
   },
+  "claude_switch_return_mode": {
+    "kind": "choice",
+    "label": "Claude: after switching to a backup",
+    "description": "When to go back to the highest-priority account. Use what is left on the backup first, or go back as soon as the main account has room again.",
+    "default": "recovered",
+    "choices": [
+      {
+        "value": "recovered",
+        "label": "Back when main recovers"
+      },
+      {
+        "value": "drain",
+        "label": "Use up the backup first"
+      }
+    ]
+  },
   "claude_switch_cooldown": {
     "kind": "choice",
     "label": "Claude: wait between switches",
