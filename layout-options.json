@@ -1,0 +1,112 @@
+{
+  "claude_switch_auto": {
+    "kind": "switch",
+    "label": "Claude: switch accounts automatically",
+    "description": "Moves to the backup account when the active one nears its limit and back when it recovers. Runs as a timer on each machine with claude-switch.",
+    "default": false
+  },
+  "claude_switch_threshold": {
+    "kind": "choice",
+    "label": "Claude: switch at",
+    "description": "Use of the fullest window (5h or 7d) that triggers a switch.",
+    "default": "90",
+    "choices": [
+      {
+        "value": "80",
+        "label": "80%"
+      },
+      {
+        "value": "85",
+        "label": "85%"
+      },
+      {
+        "value": "90",
+        "label": "90%"
+      },
+      {
+        "value": "95",
+        "label": "95%"
+      }
+    ]
+  },
+  "claude_switch_back": {
+    "kind": "choice",
+    "label": "Claude: go back when main is",
+    "description": "How far under the switch point the main account must be before going back.",
+    "default": "10",
+    "choices": [
+      {
+        "value": "5",
+        "label": "5 pts lower"
+      },
+      {
+        "value": "10",
+        "label": "10 pts lower"
+      },
+      {
+        "value": "15",
+        "label": "15 pts lower"
+      },
+      {
+        "value": "20",
+        "label": "20 pts lower"
+      }
+    ]
+  },
+  "claude_switch_cooldown": {
+    "kind": "choice",
+    "label": "Claude: wait between switches",
+    "description": "",
+    "default": "5",
+    "choices": [
+      {
+        "value": "2",
+        "label": "2 min"
+      },
+      {
+        "value": "5",
+        "label": "5 min"
+      },
+      {
+        "value": "10",
+        "label": "10 min"
+      },
+      {
+        "value": "15",
+        "label": "15 min"
+      }
+    ]
+  },
+  "claude_switch_return": {
+    "kind": "choice",
+    "label": "Claude: back to main every day at",
+    "description": "A daily switch back to the highest-priority account, even if it was not triggered by limits.",
+    "default": "off",
+    "choices": [
+      {
+        "value": "off",
+        "label": "Off"
+      },
+      {
+        "value": "06:00",
+        "label": "06:00"
+      },
+      {
+        "value": "07:00",
+        "label": "07:00"
+      },
+      {
+        "value": "08:00",
+        "label": "08:00"
+      },
+      {
+        "value": "09:00",
+        "label": "09:00"
+      },
+      {
+        "value": "10:00",
+        "label": "10:00"
+      }
+    ]
+  }
+}
