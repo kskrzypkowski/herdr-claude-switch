@@ -536,15 +536,17 @@ def decide(cfg, accounts, active, last_switch, last_tick, now, used, is_dead=lam
     by priority once it is under its threshold - hysteresis. "drain" stays until 3."""
     if not accounts or active is None:
         return None, "no active saved account"
-    names = {a["name"] for a in accounts}
-    for s in due_schedules(cfg, last_tick, now):
-        if s["use"] in names and s["use"] != active["name"]:
-            return s["use"], f"schedule {s.get('on') or s['at']}"
-    if now - (last_switch or 0) < cfg["cooldown_min"] * 60:
-        return None, "cooldown"
     pct = lambda a: used(a["account"]["accountUuid"])
     line = lambda a: a.get("threshold") or cfg["threshold"]
     hot = lambda a: (pct(a) or 0) >= line(a)
+    by_name = {a["name"]: a for a in accounts}
+    for s in due_schedules(cfg, last_tick, now):
+        t = by_name.get(s["use"])
+        if t and t["name"] != active["name"] and not hot(t) and not is_dead(t):
+            return s["use"], f"schedule {s.get('on') or s['at']}"
+    # a used-up account cannot answer at all, so the cooldown does not hold it
+    if now - (last_switch or 0) < cfg["cooldown_min"] * 60 and (pct(active) or 0) < 100:
+        return None, "cooldown"
     if hot(active) or is_dead(active):
         pool = [a for a in accounts if a["name"] != active["name"] and not a.get("disabled") and not is_dead(a) and not hot(a)]
         if pool:
@@ -559,6 +561,81 @@ def decide(cfg, accounts, active, last_switch, last_tick, now, used, is_dead=lam
     return None, "nothing to do"
 
 
+# Claude Code's answer when a window is used up, written to the session transcript:
+# {"type":"assistant","isApiErrorMessage":true,"error":"rate_limit",... "You've hit your 5-hour limit · resets 4:20am"}
+PROJECTS = CLAUDE_HOME / "projects"
+RESUME_MSG = ("The Claude usage limit stopped you. claude-switch has moved this machine to another "
+              "account, so continue where you left off.")
+
+
+def limit_hit(line):
+    """When a transcript line is Claude Code's usage-limit error: its time, else None."""
+    if '"isApiErrorMessage":true' not in line or "hit your" not in line:
+        return None
+    try:
+        e = json.loads(line)
+    except ValueError:
+        return None
+    return epoch(e.get("timestamp")) if e.get("error") == "rate_limit" else None
+
+
+def tail_lines(path, size=65536):
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        n = f.tell()
+        f.seek(max(0, n - size))
+        return f.read().decode(errors="replace").splitlines()[1 if n > size else 0:]
+
+
+def limit_hit_since(t):
+    """Has any Claude Code session on this machine (subagents too) hit the usage limit after t?
+    Readings lag, so at a 100 % threshold this is what notices the account is used up."""
+    for p in PROJECTS.rglob("*.jsonl") if PROJECTS.is_dir() else []:
+        try:
+            if p.stat().st_mtime > t and any((limit_hit(l) or 0) > t for l in tail_lines(p)):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def stopped_by_limit(cwd):
+    """(uuid, time) of the limit error that ended the newest session in cwd, when it is the last
+    message there; None when the session went on or the user wrote since.
+    shortcut: two sessions in one folder -> only the newest is looked at."""
+    d = PROJECTS / re.sub(r"[^A-Za-z0-9]", "-", cwd)
+    files = sorted(d.glob("*.jsonl"), key=lambda p: p.stat().st_mtime) if d.is_dir() else []
+    for line in reversed(tail_lines(files[-1]) if files else []):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("type") in ("user", "assistant"):
+            return (e.get("uuid"), limit_hit(line)) if limit_hit(line) else None
+    return None
+
+
+def resume_stopped(last_switch):
+    """Ask idle Herdr Claude agents that the limit stopped before the last switch to go on.
+    Each error is answered once; `hc send` refuses a terminal whose prompt has text in it."""
+    try:
+        terms = json.loads(subprocess.run(["hc", "ls", "--json"], capture_output=True, text=True, check=True).stdout)["terminals"]
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError):
+        return
+    done = state().get("resumed") or []
+    for t in terms:
+        if t.get("agent") != "claude-code" or t.get("status") not in ("idle", "done") or not t.get("cwd"):
+            continue
+        hit = stopped_by_limit(t["cwd"])
+        if not hit or hit[0] in done or hit[1] >= (last_switch or 0):
+            continue
+        if subprocess.run(["hc", "send", t["address"], RESUME_MSG], capture_output=True).returncode == 0:
+            done.append(hit[0])
+            event("resumed", terminal=t["address"], cwd=t["cwd"])
+            print(f"{t['address']}: resumed")
+    save_state(resumed=done[-50:])
+
+
 def cmd_auto(dry_run=False):
     if not dry_run:
         try:
@@ -567,7 +644,11 @@ def cmd_auto(dry_run=False):
             event("poll-failed", error=type(e).__name__)
     cfg, st, now = config(), state(), time.time()
     last = st.get("last_tick") or now
-    target, why = decide(cfg, slots(), active_slot(), st.get("last_switch"), last, now, fullest, dead)
+    act = active_slot()
+    used = fullest
+    if act and limit_hit_since(max(st.get("last_switch") or 0, now - 3600)):
+        used = lambda aid: 100.0 if aid == act["account"]["accountUuid"] else fullest(aid)
+    target, why = decide(cfg, slots(), act, st.get("last_switch"), last, now, used, dead)
     if dry_run:
         print(f"would switch to {target}: {why}" if target else why)
         return 0 if target else 2
@@ -583,6 +664,10 @@ def cmd_auto(dry_run=False):
             event("blocked", to=target, reason=why, error=str(e))
             print(f"blocked: {e}")
             return 3  # one-off schedules stay for the next try
+    try:
+        resume_stopped(state().get("last_switch"))
+    except Exception as e:  # a failed nudge must not stop the timer
+        event("resume-failed", error=type(e).__name__)
     raw = read_json(CONFIG, {}) or {}
     keep = [s for s in raw.get("schedules", []) if "on" not in s or datetime.fromisoformat(s["on"]).timestamp() > now]
     if len(keep) != len(raw.get("schedules", [])):

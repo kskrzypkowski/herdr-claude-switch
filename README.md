@@ -22,7 +22,8 @@ It has two parts: a small, dependency-free CLI on the server, `claude-switch`, a
 | 🔁 **Automatic, both ways** | Switches away at your threshold. Comes back as soon as the main account recovers, or after the backup is used up. You choose. |
 | 📊 **Usage of every account** | 5-hour and weekly use of each saved account, not just the one in use, so auto never jumps to an account that is already spent. |
 | 🎚️ **Per-account rules** | An account's own threshold, priority, and a pause switch that keeps auto away from it. |
-| ⏰ **Schedules** | A daily return to main (for example 06:00) and one-off switches on a date. |
+| 💯 **Use it to 100 %** | At a 100 % threshold the switch follows the first "You've hit your limit" answer, and the agents it stopped are told to go on, on the new account. |
+| ⏰ **Schedules** | A daily return to main (for example 06:00) and one-off switches on a date. Never to an account that is used up or signed out. |
 | 🔔 **Login expiry alerts** | Each login ends about 30 days after sign-in. The panel warns 5 days ahead. |
 | 🛡️ **Careful with your login** | Claude Code's own locks, the outgoing login is saved first, rollback on failure, no tokens in logs or status. |
 | 🧩 **Settings in Herdr** | Everything above is also in Herdr's Settings › Look. |
@@ -50,10 +51,12 @@ stateDiagram-v2
 
 A systemd user timer runs `claude-switch auto` every 2 minutes:
 
-1. A schedule that fell due since the last check wins, daily or one-off.
-2. Nothing happens within the cooldown after a switch (5 min).
+1. A schedule that fell due since the last check wins, daily or one-off, unless its account is over its threshold or signed out.
+2. Nothing happens within the cooldown after a switch (5 min), unless the active account is used up.
 3. When the active account's fullest window reaches its threshold (its own, else the global 90 %), or its login has ended, it moves to the best other account: not paused, still signed in, under its own threshold. Higher priority wins, then an account whose usage is known, then the least used.
 4. With **Back when main recovers**, when the highest-priority account is not active and is under its threshold − hysteresis (80 %), it moves back to it, usually within 2 minutes of its reset. With **Use up the backup first**, only rule 3 moves it back. An account whose usage is unknown is never returned to.
+
+**Used up**: usage readings lag a little, so the timer also reads the tail of recent Claude Code transcripts on the machine. A "You've hit your … limit" answer since the last switch counts as 100 %. After a switch, an idle Herdr agent whose last message is that answer gets one message asking it to continue. Agents with text in their prompt are left alone. That makes a threshold of 100 % practical: each account is used to the end, and work stops for at most one timer tick.
 
 `claude-switch auto --dry-run` tells you what it would do right now.
 
@@ -146,14 +149,15 @@ Account names are letters, digits, `_` and `-`, up to 32 characters. When the la
 python3 mods/claude-switch/test_claude_switch.py   # Linux; a throwaway HOME and a fake HTTP layer
 ```
 
-24 tests cover:
+30 tests cover:
 - switching: MCP logins are kept, the rotated token is saved, Claude Code's lock is respected, an unsaved login is protected;
 - `status` never contains a token;
 - `protect` and `apply`;
 - renewing an idle slot: the new refresh token is saved before the usage call, and the active login is not touched;
 - backoff on 429, and a revoked login cleared by a new sign-in;
 - the expiry warning, `rename` and one-off schedules;
-- the auto rule: own thresholds, paused and signed-out accounts, known usage before unknown, both return schemes, cooldown and hysteresis.
+- the auto rule: own thresholds, paused and signed-out accounts, known usage before unknown, both return schemes, cooldown and hysteresis, a 100 % threshold, schedules that skip a used-up account;
+- the limit answer in a transcript: seen only after the last switch, other API errors ignored, and an agent counts as stopped only while that answer is its last message.
 
 ## Credits
 

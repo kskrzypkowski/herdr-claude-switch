@@ -8,7 +8,7 @@
   "claude_switch_threshold": {
     "kind": "choice",
     "label": "Claude: switch at",
-    "description": "Use of the fullest window (5h or 7d) that triggers a switch.",
+    "description": "Use of the fullest window (5h or 7d) that triggers a switch. At 100% the switch follows the first \"hit your limit\" answer, and the stopped agents are asked to go on.",
     "default": "90",
     "choices": [
       {
@@ -26,6 +26,10 @@
       {
         "value": "95",
         "label": "95%"
+      },
+      {
+        "value": "100",
+        "label": "100% (use it up)"
       }
     ]
   },

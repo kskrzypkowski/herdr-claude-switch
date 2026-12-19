@@ -155,14 +155,15 @@ class Switch(unittest.TestCase):
         at = time.strftime("%Y-%m-%dT%H:%M", time.localtime(time.time() + 120))
         quiet(cs.cmd_schedule, ["add", at, "backup"])
         cs.save_state(last_tick=int(time.time()))
-        used, real_use, real_time = [], cs.cmd_use, cs.time.time
+        used, real_use, real_time, real_poll, real_resume = [], cs.cmd_use, cs.time.time, cs.cmd_poll, cs.resume_stopped
         cs.cmd_use = lambda name, **k: used.append(name)
+        cs.cmd_poll = cs.resume_stopped = lambda *a, **k: None  # no network, no Herdr
         try:
             cs.time.time = lambda: real_time() + 180
             quiet(cs.cmd_auto)
             quiet(cs.cmd_auto)
         finally:
-            cs.cmd_use, cs.time.time = real_use, real_time
+            cs.cmd_use, cs.time.time, cs.cmd_poll, cs.resume_stopped = real_use, real_time, real_poll, real_resume
         self.assertEqual(used, ["backup"])
         self.assertEqual(cs.config()["schedules"], [])
 
@@ -214,7 +215,7 @@ class Decide(unittest.TestCase):
     def test_schedule_wins(self):
         at = time.strftime("%H:%M", time.localtime(self.now - 60))
         cfg = {**self.cfg, "schedules": [{"at": at, "use": "main"}]}
-        self.assertEqual(self.run_(self.backup, {"A": 95, "B": 10}, cfg=cfg), ("main", f"schedule {at}"))
+        self.assertEqual(self.run_(self.backup, {"A": 50, "B": 10}, cfg=cfg), ("main", f"schedule {at}"))
 
 
     def test_own_threshold(self):
@@ -243,6 +244,58 @@ class Decide(unittest.TestCase):
 
     def test_unknown_main_usage_does_not_pull_back(self):
         self.assertIsNone(self.run_(self.backup, {"B": 40})[0])
+
+    def test_used_up_account_skips_the_cooldown(self):
+        self.assertEqual(self.run_(self.main, {"A": 100, "B": 0}, last_switch=self.now - 60)[0], "backup")
+
+    def test_threshold_100_uses_the_account_up(self):
+        cfg = {**cs.DEFAULTS, "threshold": 100}
+        self.assertIsNone(self.run_(self.main, {"A": 99, "B": 0}, cfg=cfg)[0])
+        self.assertEqual(self.run_(self.main, {"A": 100, "B": 0}, cfg=cfg)[0], "backup")
+
+    def test_schedule_skips_a_used_up_account(self):
+        at = time.strftime("%H:%M", time.localtime(self.now - 60))
+        cfg = {**cs.DEFAULTS, "schedules": [{"at": at, "use": "main"}]}
+        self.assertIsNone(self.run_(self.backup, {"A": 96, "B": 40}, cfg=cfg)[0])
+
+
+class LimitHit(unittest.TestCase):
+    """Claude Code's usage-limit answer in a transcript, and agents it stopped."""
+    cwd = "/home/me/dev/app.x"
+
+    def line(self, at, uuid="u1", hit=True, kind="assistant"):
+        e = {"type": kind, "uuid": uuid, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(at))}
+        if hit:
+            e.update(isApiErrorMessage=True, error="rate_limit",
+                     message={"content": [{"type": "text", "text": "You've hit your 5-hour limit \u00b7 resets 4:20am"}]})
+        return json.dumps(e, separators=(",", ":"), ensure_ascii=False)
+
+    def setUp(self):
+        self.dir = cs.PROJECTS / "-home-me-dev-app-x"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.now = int(time.time())
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(cs.PROJECTS, ignore_errors=True)
+
+    def write(self, *lines):
+        (self.dir / "s1.jsonl").write_text("\n".join(lines) + "\n")
+
+    def test_seen_after_but_not_before(self):
+        self.write(self.line(self.now - 100, hit=False, kind="user"), self.line(self.now - 50))
+        self.assertTrue(cs.limit_hit_since(self.now - 60))
+        self.assertFalse(cs.limit_hit_since(self.now - 40))
+
+    def test_other_api_errors_do_not_count(self):
+        self.write(self.line(self.now - 50).replace("hit your", "overloaded"))
+        self.assertFalse(cs.limit_hit_since(self.now - 60))
+
+    def test_stopped_only_while_the_error_is_last(self):
+        self.write(self.line(self.now - 50), '{"type":"system","x":1}')
+        self.assertEqual(cs.stopped_by_limit(self.cwd), ("u1", self.now - 50))
+        self.write(self.line(self.now - 50), self.line(self.now - 10, "u2", hit=False, kind="user"))
+        self.assertIsNone(cs.stopped_by_limit(self.cwd))
 
 
 if __name__ == "__main__":

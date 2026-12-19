@@ -134,7 +134,7 @@ export default class ClaudeSwitch extends View {
       .hover((x) => x.text_color(t.foreground)).when(Boolean(tip), (e) => e.tooltip(tip))
       .when(this.busy == null, (e) => e.on_click(onClick)).child(label);
     const controls = (m, a) => {
-      const steps = [null, 70, 80, 85, 90, 95];
+      const steps = [null, 70, 80, 85, 90, 95, 100];
       const next = steps[(steps.indexOf(a.threshold ?? null) + 1) % steps.length];
       return h_flex().gap(10)
         .child(link(`cs-th-${m}-${a.name}`, `limit ${a.threshold ? `${a.threshold}%` : "auto"}`,
